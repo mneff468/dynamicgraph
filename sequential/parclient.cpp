@@ -22,14 +22,11 @@ using namespace rapidjson;
 bool debug = false;
 const string SERVICE_URL = "http://hollywood-graph-crawler.bridgesuncc.org/neighbors/";
 
-struct ParseException : std::runtime_error, rapidjson::ParseResult {
-    ParseException(rapidjson::ParseErrorCode code, const char* msg, size_t offset)
-        : std::runtime_error(msg), rapidjson::ParseResult(code, offset) {}
-};
-
-#define RAPIDJSON_PARSE_ERROR_NORETURN(code, offset) \
-    throw ParseException(code, #code, offset)
-
+size_t WriteCallback(void* contents, size_t size, size_t nmemb, string* output) {
+    size_t totalSize = size * nmemb;
+    output->append((char*)contents, totalSize);
+    return totalSize;
+}
 
 string url_encode(CURL* curl, const string& input) {
     char* out = curl_easy_escape(curl, input.c_str(), (int)input.size());
@@ -38,17 +35,9 @@ string url_encode(CURL* curl, const string& input) {
     return s;
 }
 
-size_t WriteCallback(void* contents, size_t size, size_t nmemb, string* output) {
-    size_t totalSize = size * nmemb;
-    output->append((char*)contents, totalSize);
-    return totalSize;
-}
-
 string fetch_neighbors(CURL* curl, const string& node) {
     string url = SERVICE_URL + url_encode(curl, node);
     string response;
-
-    if (debug) cout << "Sending request to: " << url << endl;
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
@@ -60,15 +49,11 @@ string fetch_neighbors(CURL* curl, const string& node) {
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
 
     CURLcode res = curl_easy_perform(curl);
-
     curl_slist_free_all(headers);
 
-    if (res != CURLE_OK) {
-        cerr << "CURL error: " << curl_easy_strerror(res) << endl;
+    if (res != CURLE_OK){
         return "{}";
     }
-
-    if (debug) cout << "Response received: " << response << endl;
     return response;
 }
 
@@ -77,37 +62,34 @@ vector<string> get_neighbors(const string& json_str) {
     Document doc;
     doc.Parse(json_str.c_str());
 
-    if (doc.HasParseError()) {
-        throw ParseException(doc.GetParseError(), "JSON parse error", doc.GetErrorOffset());
-    }
+    if (doc.HasParseError()) return neighbors;
 
     if (doc.HasMember("neighbors") && doc["neighbors"].IsArray()) {
-        for (const auto& neighbor : doc["neighbors"].GetArray()) {
-            neighbors.push_back(neighbor.GetString());
+        for (const auto& n : doc["neighbors"].GetArray()) {
+            neighbors.push_back(n.GetString());
         }
     }
     return neighbors;
 }
 
-//BlockingQueue
 template <typename T>
 class BlockingQueue {
 public:
     void push(T item) {
         {
             lock_guard<mutex> lock(m_);
-            if (closed_) return; // ignore pushes 
+            if (closed_) return;
             q_.push(std::move(item));
         }
         cv_.notify_one();
     }
 
-    // Returns false when queue is closed and empty
+    // false when closed and empty
     bool pop(T& out) {
         unique_lock<mutex> lock(m_);
         cv_.wait(lock, [&] { return closed_ || !q_.empty(); });
 
-        if (q_.empty()) return false; // closed must be true here
+        if (q_.empty()) return false;
         out = std::move(q_.front());
         q_.pop();
         return true;
@@ -138,21 +120,19 @@ struct WorkItem {
     int level;
 };
 
-// Parallel BFS
 vector<string> bfs_parallel(const string& start, int maxDepth, int numThreads) {
     BlockingQueue<WorkItem> workQ;
 
     unordered_set<string> visited;
-    visited.reserve(100000);
+    visited.reserve(200000);
     mutex visited_m;
 
     vector<string> result;
-    result.reserve(100000);
+    result.reserve(200000);
     mutex result_m;
 
-    atomic<int> activeWorkers{0};
+    atomic<int> active{0};
 
-    // seed
     {
         lock_guard<mutex> lock(visited_m);
         visited.insert(start);
@@ -160,49 +140,39 @@ vector<string> bfs_parallel(const string& start, int maxDepth, int numThreads) {
     workQ.push({start, 0});
 
     auto worker = [&]() {
-        // Each thread gets its own cutl handle
         CURL* curl = curl_easy_init();
-        if (!curl) {
-            cerr << "Failed to initialize CURL in worker thread\n";
-            return;
-        }
+        if (!curl) return;
 
         WorkItem item;
         while (workQ.pop(item)) {
-            activeWorkers.fetch_add(1);
+            active.fetch_add(1);
 
-            // record node in results
+            // add to results
             {
                 lock_guard<mutex> lock(result_m);
                 result.push_back(item.node);
             }
 
             if (item.level < maxDepth) {
-                try {
-                    auto json = fetch_neighbors(curl, item.node);
-                    auto nbrs = get_neighbors(json);
+                auto json = fetch_neighbors(curl, item.node);
+                auto nbrs = get_neighbors(json);
 
-                    for (auto& nbr : nbrs) {
-                        bool isNew = false;
-                        {
-                            lock_guard<mutex> lock(visited_m);
-                            auto [it, inserted] = visited.insert(nbr);
-                            isNew = inserted;
-                        }
-                        if (isNew) {
-                            workQ.push({nbr, item.level + 1});
-                        }
+                for (auto& nbr : nbrs) {
+                    bool isNew = false;
+                    {
+                        lock_guard<mutex> lock(visited_m);
+                        isNew = visited.insert(nbr).second;
                     }
-                } catch (const exception& e) {
-                    cerr << "Error processing node: " << item.node << " : " << e.what() << "\n";
-                    // You can choose to continue
+                    if (isNew) {
+                        workQ.push({nbr, item.level + 1});
+                    }
                 }
             }
 
-            activeWorkers.fetch_sub(1);
+            active.fetch_sub(1);
 
-            // termination check: if no queued work and nobody active, close queue
-            if (workQ.empty() && activeWorkers.load() == 0) {
+            //if no queued work and nobody active, close queue
+            if (workQ.empty() && active.load() == 0) {
                 workQ.close();
             }
         }
@@ -212,51 +182,45 @@ vector<string> bfs_parallel(const string& start, int maxDepth, int numThreads) {
 
     vector<thread> threads;
     threads.reserve(numThreads);
-    for (int i = 0; i < numThreads; i++) {
-        threads.emplace_back(worker);
-    }
+    for (int i = 0; i < numThreads; i++) threads.emplace_back(worker);
     for (auto& t : threads) t.join();
 
     return result;
 }
 
-// main
 int main(int argc, char* argv[]) {
-    if (argc != 3 && argc != 4) {
-        cerr << "Usage: " << argv[0] << " <node_name> <depth> [num_threads]\n";
+    if (argc != 4) {
+        cerr << "Usage: " << argv[0] << " <node_name> <depth> <num_threads>\n";
         cerr << "Example: " << argv[0] << " \"Tom Hanks\" 4 8\n";
         return 1;
     }
 
     string start_node = argv[1];
     int depth = 0;
-    int numThreads = 8;
+    int threads = 0;
 
     try {
         depth = stoi(argv[2]);
-        if (argc == 4) numThreads = stoi(argv[3]);
+        threads = stoi(argv[3]);
     } catch (...) {
-        cerr << "Error: depth and num_threads must be integers.\n";
+        cerr << "Depth and num_threads must be integers.\n";
         return 1;
     }
 
-    if (depth < 0 || numThreads <= 0) {
-        cerr << "Error: depth must be >= 0 and num_threads must be > 0.\n";
+    if (depth < 0 || threads <= 0) {
+        cerr << "Depth must be >= 0 and num_threads must be > 0.\n";
         return 1;
     }
 
-    // curl global init once
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
-    const auto startTime = chrono::steady_clock::now();
+    auto t0 = chrono::steady_clock::now();
+    auto nodes = bfs_parallel(start_node, depth, threads);
 
-    auto nodes = bfs_parallel(start_node, depth, numThreads);
-    for (auto& n : nodes) {
-        cout << "- " << n << "\n";
-    }
+    for (auto& n : nodes) cout << "- " << n << "\n";
 
-    const auto endTime = chrono::steady_clock::now();
-    chrono::duration<double> elapsed = endTime - startTime;
+    auto t1 = chrono::steady_clock::now();
+    chrono::duration<double> elapsed = t1 - t0;
     cout << "Time to crawl: " << elapsed.count() << "s\n";
 
     curl_global_cleanup();

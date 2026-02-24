@@ -1,11 +1,20 @@
 CXX=g++
-CXXFLAGS=-O2 -std=c++17 -pthread -I ./external_rapidjson/include
-LDFLAGS=-lcurl
+CXXFLAGS=-O2 -std=c++17 -pthread -I ../external_rapidjson/include
+LDFLAGS=-lcurl -pthread
 
-all: client
+all: seqclient parclient
 
-client: client.o
-	$(CXX) $< -o $@ $(LDFLAGS) -pthread
+seqclient: seqclient.o
+	$(CXX) $< -o $@ $(LDFLAGS)
+
+parclient: parclient.o
+	$(CXX) $< -o $@ $(LDFLAGS)
+
+seqclient.o: seqclient.cpp
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+parclient.o: parclient.cpp
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 clean:
-	-rm -f client client.o
+	rm -f *.o seqclient parclient
