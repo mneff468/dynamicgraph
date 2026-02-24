@@ -22,7 +22,6 @@ using namespace rapidjson;
 bool debug = false;
 const string SERVICE_URL = "http://hollywood-graph-crawler.bridgesuncc.org/neighbors/";
 
-// ---------- RapidJSON ParseException (your existing style) ----------
 struct ParseException : std::runtime_error, rapidjson::ParseResult {
     ParseException(rapidjson::ParseErrorCode code, const char* msg, size_t offset)
         : std::runtime_error(msg), rapidjson::ParseResult(code, offset) {}
@@ -31,7 +30,7 @@ struct ParseException : std::runtime_error, rapidjson::ParseResult {
 #define RAPIDJSON_PARSE_ERROR_NORETURN(code, offset) \
     throw ParseException(code, #code, offset)
 
-// ---------- libcurl helpers ----------
+
 string url_encode(CURL* curl, const string& input) {
     char* out = curl_easy_escape(curl, input.c_str(), (int)input.size());
     string s = out ? out : "";
@@ -90,14 +89,14 @@ vector<string> get_neighbors(const string& json_str) {
     return neighbors;
 }
 
-// ---------- BlockingQueue ----------
+//BlockingQueue
 template <typename T>
 class BlockingQueue {
 public:
     void push(T item) {
         {
             lock_guard<mutex> lock(m_);
-            if (closed_) return; // ignore pushes after close
+            if (closed_) return; // ignore pushes 
             q_.push(std::move(item));
         }
         cv_.notify_one();
@@ -108,7 +107,7 @@ public:
         unique_lock<mutex> lock(m_);
         cv_.wait(lock, [&] { return closed_ || !q_.empty(); });
 
-        if (q_.empty()) return false; // closed_ must be true here
+        if (q_.empty()) return false; // closed must be true here
         out = std::move(q_.front());
         q_.pop();
         return true;
@@ -134,13 +133,12 @@ private:
     bool closed_ = false;
 };
 
-// ---------- Work item ----------
 struct WorkItem {
     string node;
     int level;
 };
 
-// ---------- Parallel BFS ----------
+// Parallel BFS
 vector<string> bfs_parallel(const string& start, int maxDepth, int numThreads) {
     BlockingQueue<WorkItem> workQ;
 
@@ -162,7 +160,7 @@ vector<string> bfs_parallel(const string& start, int maxDepth, int numThreads) {
     workQ.push({start, 0});
 
     auto worker = [&]() {
-        // Each thread gets its own CURL handle
+        // Each thread gets its own cutl handle
         CURL* curl = curl_easy_init();
         if (!curl) {
             cerr << "Failed to initialize CURL in worker thread\n";
@@ -173,7 +171,7 @@ vector<string> bfs_parallel(const string& start, int maxDepth, int numThreads) {
         while (workQ.pop(item)) {
             activeWorkers.fetch_add(1);
 
-            // record node in results (thread-safe)
+            // record node in results
             {
                 lock_guard<mutex> lock(result_m);
                 result.push_back(item.node);
@@ -197,7 +195,7 @@ vector<string> bfs_parallel(const string& start, int maxDepth, int numThreads) {
                     }
                 } catch (const exception& e) {
                     cerr << "Error processing node: " << item.node << " : " << e.what() << "\n";
-                    // You can choose to continue instead of killing the run
+                    // You can choose to continue
                 }
             }
 
@@ -222,7 +220,7 @@ vector<string> bfs_parallel(const string& start, int maxDepth, int numThreads) {
     return result;
 }
 
-// ---------- main ----------
+// main
 int main(int argc, char* argv[]) {
     if (argc != 3 && argc != 4) {
         cerr << "Usage: " << argv[0] << " <node_name> <depth> [num_threads]\n";
